@@ -2,12 +2,13 @@
 """
 Sistema web para la gestión de inventario y ventas en tiendas de barrio
 Proyecto de Grado - UNAD - Ingeniería de Sistemas
-Prototipo funcional (TRL5) - Fase 4
+Prototipo funcional - Fases 4 y 5
 
 Autores: Andrés Felipe Velandia Naranjo, Andrés Felipe Pérez Pérez
 """
 import os
 from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 from functools import wraps
 
 from flask import Flask, render_template, request, redirect, url_for, session, flash, jsonify
@@ -20,12 +21,24 @@ BASE_DIR = os.path.abspath(os.path.dirname(__file__))
 
 app = Flask(__name__)
 app.config['SECRET_KEY'] = os.environ.get('SECRET_KEY', 'clave-secreta-dev-cambiar-en-produccion')
-app.config['SQLALCHEMY_DATABASE_URI'] = 'sqlite:///' + os.path.join(BASE_DIR, 'instance', 'tienda.db')
+INSTANCE_DIR = os.path.join(BASE_DIR, 'instance')
+app.config['SQLALCHEMY_DATABASE_URI'] = os.environ.get(
+    'DATABASE_URL', 'sqlite:///' + os.path.join(INSTANCE_DIR, 'tienda.db'))
 app.config['SQLALCHEMY_TRACK_MODIFICATIONS'] = False
 
 db.init_app(app)
 
 DIAS_ALERTA_VENCIMIENTO = 7
+TZ_COLOMBIA = ZoneInfo('America/Bogota')
+
+
+def ahora():
+    """Fecha y hora actuales en Colombia (sin zona, para guardar en la base de datos)."""
+    return datetime.now(TZ_COLOMBIA).replace(tzinfo=None)
+
+
+def hoy_local():
+    return ahora().date()
 
 
 def login_required(f):
@@ -39,7 +52,7 @@ def login_required(f):
 
 
 def get_alertas(tendero_id):
-    hoy = datetime.utcnow().date()
+    hoy = hoy_local()
     limite = hoy + timedelta(days=DIAS_ALERTA_VENCIMIENTO)
     productos = Producto.query.filter_by(tendero_id=tendero_id, activo=True).all()
     alertas_stock = [p for p in productos if p.stock_actual <= p.stock_minimo]
@@ -112,7 +125,7 @@ def dashboard():
     tid = session['tendero_id']
     alertas_stock, alertas_venc = get_alertas(tid)
 
-    hoy = datetime.utcnow().date()
+    hoy = hoy_local()
     ventas_hoy = Venta.query.filter(
         Venta.tendero_id == tid,
         func.date(Venta.fecha) == hoy
@@ -224,11 +237,12 @@ def venta_nueva():
             flash('Debe agregar al menos un producto a la venta.', 'danger')
             return redirect(url_for('venta_nueva'))
 
-        venta = Venta(tendero_id=tid, fecha=datetime.utcnow(), total=0)
+        venta = Venta(tendero_id=tid, fecha=ahora(), total=0)
         db.session.add(venta)
         db.session.flush()
 
         total = 0.0
+        ajustados = []
         for pid_str, cant_str in zip(producto_ids, cantidades):
             try:
                 pid = int(pid_str)
@@ -240,6 +254,8 @@ def venta_nueva():
             producto = Producto.query.filter_by(id=pid, tendero_id=tid).first()
             if not producto:
                 continue
+            if cant > producto.stock_actual:
+                ajustados.append(producto.nombre)
             cant = min(cant, producto.stock_actual)
             if cant <= 0:
                 continue
@@ -255,6 +271,8 @@ def venta_nueva():
         venta.total = total
         db.session.commit()
         flash(f'Venta registrada por un total de ${total:,.0f}.', 'success')
+        if ajustados:
+            flash('Se ajustó la cantidad al stock disponible en: ' + ', '.join(ajustados) + '.', 'warning')
         return redirect(url_for('dashboard'))
 
     lista = Producto.query.filter_by(tendero_id=tid, activo=True).filter(Producto.stock_actual > 0).order_by(Producto.nombre).all()
@@ -274,7 +292,7 @@ def ventas_lista():
 @login_required
 def reportes():
     tid = session['tendero_id']
-    hoy = datetime.utcnow().date()
+    hoy = hoy_local()
     hace_7 = hoy - timedelta(days=7)
     hace_30 = hoy - timedelta(days=30)
 
@@ -327,7 +345,7 @@ def crear_datos_demo():
     db.session.add(demo)
     db.session.commit()
 
-    hoy = datetime.utcnow().date()
+    hoy = hoy_local()
     productos_demo = [
         ('Arroz x 500g', 'Granos', 1800, 2300, 20, 5, hoy + timedelta(days=120)),
         ('Leche entera 1L', 'Lácteos', 3200, 3900, 10, 5, hoy + timedelta(days=3)),
@@ -344,9 +362,24 @@ def crear_datos_demo():
     db.session.commit()
 
 
-if __name__ == '__main__':
+def init_db():
+    """Crea las tablas (y los datos de demostración) si no existen. Se ejecuta al importar
+    el módulo para que funcione igual con `python app.py`, gunicorn o PythonAnywhere."""
     with app.app_context():
-        os.makedirs(os.path.join(BASE_DIR, 'instance'), exist_ok=True)
+        os.makedirs(INSTANCE_DIR, exist_ok=True)
         db.create_all()
-        crear_datos_demo()
-    app.run(debug=True, host='0.0.0.0', port=5000)
+        if os.environ.get('CREAR_DATOS_DEMO', '1') == '1':
+            crear_datos_demo()
+
+
+init_db()
+
+
+if __name__ == '__main__':
+    # Modo depuración y acceso desde la red local desactivados por defecto (seguridad).
+    # Para desarrollo: set FLASK_DEBUG=1 (Windows) / export FLASK_DEBUG=1 (Linux/Mac).
+    app.run(
+        debug=os.environ.get('FLASK_DEBUG', '0') == '1',
+        host=os.environ.get('HOST', '127.0.0.1'),
+        port=int(os.environ.get('PORT', '5000')),
+    )
